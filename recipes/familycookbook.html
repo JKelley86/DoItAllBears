@@ -1791,5 +1791,162 @@ You can review and correct it before autofilling.">
 </script>
 
   
+
+<!-- Paste below the existing inline scanner, immediately before </body>.
+     Configured for https://jkelley86.github.io (origin, no path). -->
+<script>
+(function () {
+  const WORKER_URL = 'https://bear-book-scanner.justinkelley2009.workers.dev';
+  const $ = id => document.getElementById(id);
+  const scanner = $('recipeScanner');
+  const button = $('startRecipeScan');
+  if (!scanner || !button || $('scanEngine')) return;
+
+  const settings = document.createElement('div');
+  settings.style.margin = '0.8rem 0';
+  settings.innerHTML = `
+    <label for="scanEngine">Scanning mode</label>
+    <select id="scanEngine" style="margin-top:0.35rem">
+      <option value="google">Handwritten Scan (Google Vision)</option>
+      <option value="local">Quick Scan (free, local)</option>
+    </select>
+    <div id="scanAllowance" style="font-size:.78rem;color:var(--text-muted);margin-top:.5rem" role="status">
+      Loading monthly scan allowance...
+    </div>
+    <p id="scanPrivacy" style="margin-top:.5rem">
+      Handwritten Scan sends pictures to Google for text recognition.
+    </p>`;
+  scanner.insertBefore(settings, button.closest('.scanner-buttons'));
+  const selected = $('scanEngine');
+  const localScan = button.onclick;
+  let files = [], code = '', active = false, session = 0;
+
+  // Mirror the existing scanner's selected files without replacing its UI.
+  ['recipeCamera','recipeUpload'].forEach(id => {
+    $(id).addEventListener('change', e => {
+      for (const file of e.target.files) {
+        if (files.length >= 8) break;
+        files.push(file);
+      }
+    }, true);
+  });
+  $('clearRecipeScan').addEventListener('click', () => { files = []; }, true);
+
+  function displayUsage(data) {
+    if (typeof data?.remaining !== 'number') return;
+    $('scanAllowance').textContent =
+      data.remaining + ' of ' + data.limit +
+      ' handwritten photo scans remaining this month (' + data.month + ').';
+  }
+  async function refreshUsage() {
+    try {
+      const response = await fetch(WORKER_URL + '/usage',{cache:'no-store'});
+      if(!response.ok) throw new Error('Unavailable');
+      displayUsage(await response.json());
+    } catch(e) {
+      $('scanAllowance').textContent = 'Online allowance unavailable. Quick Scan still works.';
+    }
+  }
+  selected.onchange = () => {
+    $('scanPrivacy').textContent = selected.value==='google'
+      ? 'Handwritten Scan sends pictures to Google for text recognition.'
+      : 'Quick Scan processes pictures on your device without using your monthly allowance.';
+  };
+
+  function busy(flag) {
+    active = flag;
+    ['takeRecipePhoto','uploadRecipePhoto','startRecipeScan','clearRecipeScan',
+      'applyRecipeScan','scanEngine'].forEach(id => { $(id).disabled=flag; });
+    $('scanText').readOnly=flag;
+    $('scanProgress').hidden=!flag;
+  }
+  const status = message => { $('scanStatus').textContent=message; };
+
+  async function jpegBase64(file) {
+    const url=URL.createObjectURL(file);
+    try {
+      const img=new Image();
+      img.src=url;
+      await img.decode();
+      const scale=Math.min(1,2800/Math.max(img.naturalWidth,img.naturalHeight));
+      const canvas=document.createElement('canvas');
+      canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));
+      canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+      const ctx=canvas.getContext('2d');
+      ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(img,0,0,canvas.width,canvas.height);
+      return canvas.toDataURL('image/jpeg',0.9).split(',')[1];
+    } finally {URL.revokeObjectURL(url);}
+  }
+
+  async function onlineScan() {
+    if(active) return;
+    if(!files.length) {status('Please take or upload a picture first.');return;}
+    if($('scanText').value.trim() && !confirm('Replace previous recognized text?'))return;
+    if(!code) code=prompt('Enter the family handwritten scan code:') || '';
+    if(!code) {status('Handwritten Scan canceled.');return;}
+    const token=++session;
+    const batch=files.slice();
+    const texts=[];
+    let failures=0;
+    let stopped='';
+    busy(true);
+    $('scanProgress').value=0;
+    try {
+      for(let i=0;i<batch.length;i++) {
+        if(token!==session)return;
+        status('Handwritten Scan: photo '+(i+1)+' of '+batch.length+'...');
+        let image;
+        try { image=await jpegBase64(batch[i]); }
+        catch(e) { failures++; continue; }
+        if(token!==session)return;
+        const response=await fetch(WORKER_URL+'/scan',{
+          method:'POST',
+          headers:{'Content-Type':'application/json','X-Scan-Code':code},
+          body:JSON.stringify({image})
+        });
+        const data=await response.json();
+        if(token!==session)return;
+        displayUsage(data);
+        if(!response.ok) {
+          if(response.status===401)code='';
+          stopped=data.error || 'Handwritten scan failed.';
+          break; // No automatic retries or further charges on errors.
+        }
+        if(data.text?.trim())texts.push(data.text.trim());else failures++;
+        $('scanProgress').value=Math.round((i+1)/batch.length*100);
+      }
+      if(token!==session)return;
+      if(texts.length) $('scanText').value=texts.join('\n\n');
+      status([texts.length?'Text ready. Review it, then select Autofill Recipe.':'',
+        failures?failures+' picture(s) could not be read.':'',
+        stopped || (!texts.length?'No readable text found.':'')].filter(Boolean).join(' '));
+    } catch(e) {
+      if(token!==session)return;
+      if(texts.length) $('scanText').value=texts.join('\n\n');
+      status('Online scanner unavailable. Any completed text was kept. Try Quick Scan or check the Worker setup.');
+    } finally {
+      if(token===session) {busy(false);refreshUsage();}
+    }
+  }
+
+  button.onclick=function(e) {
+    return selected.value==='google' ? onlineScan() : localScan.call(this,e);
+  };
+  // Prevent old online results from being written into a new recipe.
+  ['openAddModal','closeModal','populateFormForEdit'].forEach(name=>{
+    const original=window[name];
+    if(typeof original!=='function')return;
+    window[name]=function(...args) {
+      session++;files=[];busy(false);
+      const result=original.apply(this,args);
+      if(name!=='closeModal') refreshUsage();
+      return result;
+    };
+  });
+  refreshUsage();
+})();
+</script>
+
 </body>
 </html>
