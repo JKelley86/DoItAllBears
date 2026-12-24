@@ -1111,6 +1111,685 @@ async function init() {
 }
 init();
 </script>
-<script src="bear-book-scanner.js"></script>
+
+
+<style>
+#recipeScanner {
+  background: var(--parchment);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1.2rem;
+  margin-bottom: 1.8rem;
+}
+#recipeScanner h3 {
+  font-family: 'Playfair Display', serif;
+  color: var(--brown-deep);
+  margin-bottom: 0.6rem;
+}
+#recipeScanner p {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  margin-bottom: 0.8rem;
+  line-height: 1.5;
+}
+.scanner-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin: 0.8rem 0;
+}
+.scanner-buttons button {
+  flex: 1 1 120px;
+  padding: 0.8rem;
+  letter-spacing: 0.05em;
+  touch-action: manipulation;
+}
+.scanner-buttons button:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+#scanPreview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+#scanPreview img {
+  width: 100px;
+  height: 100px;
+  object-fit: contain;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+}
+#scanProgress {
+  width: 100%;
+  accent-color: var(--green);
+}
+#scanStatus {
+  font-size: 0.8rem;
+  color: var(--brown-mid);
+  margin: 0.8rem 0;
+  overflow-wrap: anywhere;
+}
+#scanText {
+  min-height: 150px;
+  font-size: 16px;
+}
+#recipeScanner [hidden] {
+  display: none !important;
+}
+</style>
+
+<script>
+(function () {
+  const modal = document.querySelector(
+    '#recipeModal .modal-body'
+  );
+
+  if (!modal || document.getElementById('recipeScanner')) return;
+
+  const scanner = document.createElement('div');
+  scanner.id = 'recipeScanner';
+
+  scanner.innerHTML = `
+    <h3>📷 Scan a Recipe</h3>
+
+    <p>
+      Take a picture of a recipe card or upload
+      pictures to automatically fill out your recipe.
+    </p>
+
+    <input type="file"
+      id="recipeCamera"
+      accept="image/*"
+      capture="environment"
+      hidden>
+
+    <input type="file"
+      id="recipeUpload"
+      accept="image/*"
+      multiple
+      hidden>
+
+    <div class="scanner-buttons">
+      <button class="btn btn-green" id="takeRecipePhoto">
+        📷 Take a Photo
+      </button>
+
+      <button class="btn" id="uploadRecipePhoto">
+        ↑ Upload Pictures
+      </button>
+    </div>
+
+    <div id="scanPreview"></div>
+
+    <div class="scanner-buttons">
+      <button class="btn btn-solid" id="startRecipeScan">
+        Scan Pictures
+      </button>
+
+      <button class="btn" id="clearRecipeScan">
+        Clear Pictures
+      </button>
+    </div>
+
+    <progress id="scanProgress"
+      value="0" max="100" hidden>
+    </progress>
+
+    <div id="scanStatus" role="status"></div>
+
+    <label for="scanText">Recognized Recipe Text</label>
+
+    <textarea id="scanText"
+      placeholder="Scanned text will appear here.
+You can review and correct it before autofilling.">
+    </textarea>
+
+    <div class="scanner-buttons">
+      <button class="btn btn-green"
+        id="applyRecipeScan">
+        Autofill Recipe
+      </button>
+    </div>
+  `;
+
+  modal.prepend(scanner);
+
+  const $ = id => document.getElementById(id);
+
+  let photos = [];
+  let previewURLs = [];
+  let scanning = false;
+  let ocrLoading = null;
+  let scanSession = 0;
+
+  function status(message) {
+    $('scanStatus').textContent = message;
+  }
+
+  function clearPictures() {
+    previewURLs.forEach(url => URL.revokeObjectURL(url));
+    previewURLs = [];
+    photos = [];
+    $('scanPreview').replaceChildren();
+  }
+
+  function addPictures(files) {
+    for (const file of files) {
+      if (photos.length >= 8) break;
+
+      photos.push(file);
+
+      const url = URL.createObjectURL(file);
+      previewURLs.push(url);
+
+      const image = document.createElement('img');
+      image.src = url;
+      image.alt = 'Recipe photograph';
+
+      $('scanPreview').appendChild(image);
+    }
+
+    status(photos.length + ' picture(s) ready to scan.');
+  }
+
+  $('takeRecipePhoto').onclick = function () {
+    $('recipeCamera').click();
+  };
+
+  $('uploadRecipePhoto').onclick = function () {
+    $('recipeUpload').click();
+  };
+
+  $('recipeCamera').onchange = function () {
+    addPictures(this.files);
+    this.value = '';
+  };
+
+  $('recipeUpload').onchange = function () {
+    addPictures(this.files);
+    this.value = '';
+  };
+
+  $('clearRecipeScan').onclick = function () {
+    clearPictures();
+    status('Pictures cleared.');
+  };
+
+  function loadOCR() {
+    if (window.Tesseract) {
+      return Promise.resolve(window.Tesseract);
+    }
+
+    if (ocrLoading) return ocrLoading;
+
+    ocrLoading = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+
+      script.src =
+        'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+
+      script.onload = () => {
+        if (window.Tesseract) {
+          resolve(window.Tesseract);
+        } else {
+          reject(new Error('OCR library unavailable.'));
+        }
+      };
+
+      script.onerror = () => {
+        script.remove();
+        reject(new Error(
+          'Could not download the OCR engine.'
+        ));
+      };
+
+      document.head.appendChild(script);
+    }).catch(error => {
+      ocrLoading = null;
+      throw error;
+    });
+
+    return ocrLoading;
+  }
+
+  function setScanning(active) {
+    scanning = active;
+
+    [
+      'takeRecipePhoto',
+      'uploadRecipePhoto',
+      'startRecipeScan',
+      'clearRecipeScan',
+      'applyRecipeScan'
+    ].forEach(id => {
+      $(id).disabled = active;
+    });
+
+    $('scanProgress').hidden = !active;
+    $('scanText').readOnly = active;
+  }
+
+  $('startRecipeScan').onclick = async function () {
+    if (scanning) return;
+
+    if (!photos.length) {
+      status('Please take or upload a picture first.');
+      return;
+    }
+
+    if ($('scanText').value.trim() &&
+        !confirm('Replace the previous scanned text?')) {
+      return;
+    }
+
+    const session = ++scanSession;
+    const batch = photos.slice();
+
+    setScanning(true);
+
+    $('scanProgress').value = 0;
+
+    let worker;
+    let page = 0;
+
+    try {
+      status('Loading scanner. First use may take a minute.');
+
+      const Tesseract = await loadOCR();
+
+      if (session !== scanSession) return;
+
+      worker = await Tesseract.createWorker('eng', 1, {
+        logger: function (message) {
+          if (session !== scanSession) return;
+
+          if (message.status === 'recognizing text') {
+            const progress = Math.round(
+              ((page + message.progress) / batch.length) * 100
+            );
+
+            $('scanProgress').value = progress;
+
+            status(
+              'Scanning picture ' + (page + 1) +
+              ' of ' + batch.length +
+              ' — ' + progress + '%'
+            );
+          }
+        }
+      });
+
+      const results = [];
+      let failures = 0;
+
+      for (page = 0; page < batch.length; page++) {
+        if (session !== scanSession) return;
+
+        try {
+          const result = await worker.recognize(batch[page]);
+
+          if (result.data.text.trim()) {
+            results.push(result.data.text.trim());
+          } else {
+            failures++;
+          }
+        } catch (error) {
+          failures++;
+        }
+      }
+
+      if (session !== scanSession) return;
+
+      if (!results.length) {
+        status(
+          'No readable text found. Try a clear JPG or PNG photo.'
+        );
+        return;
+      }
+
+      $('scanText').value = results.join('\n\n');
+
+      status(
+        'Scan complete! Review the text, then select Autofill Recipe.' +
+        (failures ? ' Unreadable pictures: ' + failures : '')
+      );
+
+    } catch (error) {
+      if (session === scanSession) {
+        status(
+          'Scanning failed. Check your internet connection. ' +
+          error.message
+        );
+      }
+
+    } finally {
+      if (worker) {
+        try {
+          await worker.terminate();
+        } catch (error) {}
+      }
+
+      if (session === scanSession) {
+        setScanning(false);
+      }
+    }
+  };
+
+  function parseRecipe(text) {
+    const result = {
+      fields: {},
+      ingredients: [],
+      instructions: [],
+      unassigned: []
+    };
+
+    const lines = text
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean);
+
+    let mode = '';
+    let section = null;
+
+    function startSection(type, name) {
+      mode = type;
+
+      section = {
+        name: name,
+        items: []
+      };
+
+      result[type].push(section);
+    }
+
+    const cookingVerb =
+      /^(preheat|mix|combine|add|stir|bake|cook|heat|pour|place|whisk|beat|serve|chill|boil|simmer|melt|grease|fold|let|remove|cover|spread|season|drain|in a|in the)\b/i;
+
+    for (let i = 0; i < lines.length; i++) {
+
+      let line = lines[i].replace(/^[•●▪]\s*/, '');
+      let match;
+
+      if ((match = line.match(/^(recipe|recipe name|title):\s*(.+)$/i))) {
+        result.fields.rName = match[2];
+        continue;
+      }
+
+      if ((match = line.match(/^prep(?:aration)?(?: time)?\s*:?\s*(\d.*)$/i))) {
+        result.fields.rPrepTime = match[1];
+        continue;
+      }
+
+      if ((match = line.match(/^cook(?:ing)?(?: time)?\s*:?\s*(\d.*)$/i))) {
+        result.fields.rCookTime = match[1];
+        continue;
+      }
+
+      if ((match = line.match(/^total(?: time)?\s*:?\s*(\d.*)$/i))) {
+        result.fields.rTotalTime = match[1];
+        continue;
+      }
+
+      if ((match = line.match(/^(servings?|serves|yield):?\s*(\d+)\s*$/i))) {
+        result.fields.rServings = match[2];
+        continue;
+      }
+
+      if (/^ingredients?\s*:?$/i.test(line)) {
+        startSection('ingredients', 'Ingredients');
+        continue;
+      }
+
+      if (/^(instructions?|directions?|method|steps?|preparation)\s*:?$/i.test(line)) {
+        startSection('instructions', 'Instructions');
+        continue;
+      }
+
+      if ((match = line.match(/^(.+?) ingredients\s*:?$/i))) {
+        startSection('ingredients', match[1]);
+        continue;
+      }
+
+      if ((match = line.match(/^notes?\s*:\s*(.*)$/i))) {
+        mode = 'notes';
+        result.fields.rNotes = match[1];
+        continue;
+      }
+
+      if (mode === 'notes') {
+        result.fields.rNotes += '\n' + line;
+        continue;
+      }
+
+      const numberedStep =
+        line.match(/^(?:step\s*)?\d+[.)]\s+(.+)$/i);
+
+      const looksLikeIngredient =
+        /^[\d¼½¾⅓⅔⅛⅜⅝⅞]/.test(line) &&
+        !numberedStep;
+
+      if (i === 0 && !mode &&
+          !looksLikeIngredient &&
+          !numberedStep &&
+          !cookingVerb.test(line)) {
+        result.fields.rName = line;
+        continue;
+      }
+
+      if (mode &&
+          /^[a-z][a-z &/-]{0,40}:$/i.test(line) &&
+          !cookingVerb.test(line)) {
+
+        startSection(
+          mode,
+          line.replace(/:$/, '')
+        );
+
+        continue;
+      }
+
+      if (numberedStep || cookingVerb.test(line)) {
+        if (mode !== 'instructions') {
+          startSection('instructions', 'Instructions');
+        }
+
+      } else if (!mode && looksLikeIngredient) {
+        startSection('ingredients', 'Ingredients');
+      }
+
+      if (mode === 'ingredients') {
+        section.items.push(line);
+
+      } else if (mode === 'instructions') {
+        section.items.push(
+          numberedStep ? numberedStep[1] : line
+        );
+
+      } else {
+        result.unassigned.push(line);
+      }
+    }
+
+    result.ingredients =
+      result.ingredients.filter(s => s.items.length);
+
+    result.instructions =
+      result.instructions.filter(s => s.items.length);
+
+    return result;
+  }
+
+  function createScannedSection(type, data) {
+    const ingredient = type === 'ingredient';
+
+    const container = $(
+      ingredient
+        ? 'ingredientSections'
+        : 'instructionSections'
+    );
+
+    const section = document.createElement('div');
+    section.className = 'dynamic-section';
+
+    const header = document.createElement('div');
+    header.className = 'dynamic-section-header';
+
+    const name = document.createElement('input');
+    name.type = 'text';
+    name.className = 'section-name-input';
+    name.value = data.name;
+
+    const remove = document.createElement('button');
+    remove.className = 'btn-remove-section';
+    remove.textContent = 'Remove Section';
+    remove.onclick = () => section.remove();
+
+    header.append(name, remove);
+
+    const list = document.createElement(
+      ingredient ? 'ul' : 'ol'
+    );
+
+    list.className = type + '-list';
+
+    function addItem(value = '') {
+      const item = document.createElement('li');
+      item.className = type + '-item';
+
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.value = value;
+
+      const button = document.createElement('button');
+      button.className = 'btn-remove-item';
+      button.textContent = '✕';
+      button.onclick = () => item.remove();
+
+      item.append(input, button);
+      list.appendChild(item);
+    }
+
+    data.items.forEach(value => addItem(value));
+
+    const add = document.createElement('button');
+    add.className = 'btn-add-item';
+
+    add.textContent = ingredient
+      ? '＋ Add Ingredient'
+      : '＋ Add Step';
+
+    add.onclick = () => addItem();
+
+    section.append(header, list, add);
+    container.appendChild(section);
+  }
+
+  $('applyRecipeScan').onclick = function () {
+    const text = $('scanText').value.trim();
+
+    if (!text) {
+      status('Scan a picture or paste recipe text first.');
+      return;
+    }
+
+    const recipe = parseRecipe(text);
+
+    const existingFields =
+      Object.keys(recipe.fields).some(id => $(id).value.trim());
+
+    const existingIngredients =
+      recipe.ingredients.length &&
+      [...document.querySelectorAll(
+        '#ingredientSections li input'
+      )].some(input => input.value.trim());
+
+    const existingInstructions =
+      recipe.instructions.length &&
+      [...document.querySelectorAll(
+        '#instructionSections li input'
+      )].some(input => input.value.trim());
+
+    if (
+      (existingFields ||
+        existingIngredients ||
+        existingInstructions) &&
+      !confirm('Replace matching existing recipe fields?')
+    ) return;
+
+    Object.entries(recipe.fields).forEach(([id, value]) => {
+      $(id).value = value;
+    });
+
+    if (recipe.ingredients.length) {
+      $('ingredientSections').replaceChildren();
+
+      recipe.ingredients.forEach(section => {
+        createScannedSection('ingredient', section);
+      });
+    }
+
+    if (recipe.instructions.length) {
+      $('instructionSections').replaceChildren();
+
+      recipe.instructions.forEach(section => {
+        createScannedSection('instruction', section);
+      });
+    }
+
+    const ingredientCount = recipe.ingredients.reduce(
+      (sum, section) => sum + section.items.length, 0
+    );
+
+    const stepCount = recipe.instructions.reduce(
+      (sum, section) => sum + section.items.length, 0
+    );
+
+    status(
+      'Autofilled ' + ingredientCount + ' ingredients and ' +
+      stepCount + ' instructions. Review everything before saving.' +
+      (recipe.unassigned.length
+        ? ' Unassigned text: ' + recipe.unassigned.join(' | ')
+        : '')
+    );
+
+    $('rName').scrollIntoView({
+      behavior: 'smooth',
+      block: 'nearest'
+    });
+  };
+
+  function resetScanner() {
+    scanSession++;
+    clearPictures();
+    $('scanText').value = '';
+    $('scanProgress').value = 0;
+    setScanning(false);
+    status('');
+  }
+
+  const originalOpen = window.openAddModal;
+  const originalClose = window.closeModal;
+  const originalEdit = window.populateFormForEdit;
+
+  window.openAddModal = function (...args) {
+    resetScanner();
+    return originalOpen.apply(this, args);
+  };
+
+  window.closeModal = function (...args) {
+    resetScanner();
+    return originalClose.apply(this, args);
+  };
+
+  window.populateFormForEdit = function (...args) {
+    resetScanner();
+    return originalEdit.apply(this, args);
+  };
+
+})();
+</script>
+
+  
 </body>
 </html>
