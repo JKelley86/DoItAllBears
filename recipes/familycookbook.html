@@ -1948,5 +1948,108 @@ You can review and correct it before autofilling.">
 })();
 </script>
 
+
+<!-- Bear Book website import: insert after both existing scanner scripts. -->
+<script>
+(function(){
+  const WORKER='https://bear-book-scanner.justinkelley2009.workers.dev';
+  const $=id=>document.getElementById(id);
+  const modal=$('recipeModal')?.querySelector('.modal-body');
+  if(!modal||$('recipeLinkImport'))return;
+  const panel=document.createElement('section');
+  panel.id='recipeLinkImport';
+  panel.style.cssText='background:var(--parchment);border:1px solid var(--border);border-radius:8px;padding:1.2rem;margin-bottom:1.8rem;';
+  panel.innerHTML=`
+    <h3 style="font-family:Playfair Display,serif;color:var(--brown-deep);margin-bottom:.5rem">Import from Website</h3>
+    <p style="font-size:.82rem;color:var(--text-muted);line-height:1.5;margin-bottom:.7rem">
+      Paste a public recipe link to skip the blog and import the recipe card.
+      Imports do not use any Google photo scans.
+    </p>
+    <label for="recipeLinkURL">Recipe website link</label>
+    <input type="url" id="recipeLinkURL" style="font-size:16px;margin-top:.35rem" autocapitalize="off" autocomplete="off" placeholder="https://example.com/recipe/">
+    <button type="button" class="btn btn-green" id="recipeLinkGo" style="width:100%;margin-top:.65rem">Import Recipe</button>
+    <div id="recipeLinkStatus" role="status" aria-live="polite" style="font-size:.82rem;line-height:1.45;margin-top:.65rem;overflow-wrap:anywhere"></div>
+  `;
+  modal.prepend(panel);
+  let token=0,code='',busy=false;
+  const status=(s,error=false)=>{$('recipeLinkStatus').textContent=s;$('recipeLinkStatus').style.color=error?'#a22b25':'var(--brown-mid)';};
+  const clean=v=>String(v??'').replace(/[<>]/g,'');
+  function section(kind,name,items){
+    const container=$(kind==='ingredient'?'ingredientSections':'instructionSections');
+    const div=document.createElement('div');div.className='dynamic-section';
+    const head=document.createElement('div');head.className='dynamic-section-header';
+    const input=document.createElement('input');input.type='text';input.className='section-name-input';
+    input.value=clean(name).replace(/["']/g,'');input.setAttribute('aria-label','Section name');
+    input.style.cssText='font-size:.75rem;font-weight:700;border:none;background:transparent;padding:0;color:var(--brown-mid);width:200px;max-width:65%;';
+    const remove=document.createElement('button');remove.type='button';remove.className='btn-remove-section';remove.textContent='Remove Section';remove.onclick=()=>div.remove();
+    head.append(input,remove);
+    const list=document.createElement(kind==='ingredient'?'ul':'ol');list.className=kind+'-list';
+    function item(value=''){
+      const li=document.createElement('li');li.className=kind+'-item';
+      const field=document.createElement('input');field.type='text';field.value=clean(value);field.placeholder=kind==='ingredient'?'Enter ingredient':'Describe this step';
+      const del=document.createElement('button');del.type='button';del.className='btn-remove-item';del.textContent='✕';del.onclick=()=>li.remove();del.setAttribute('aria-label','Remove '+kind);
+      li.append(field,del);list.append(li);
+    }
+    items.forEach(item);
+    const add=document.createElement('button');add.type='button';add.className='btn-add-item';add.textContent=kind==='ingredient'?'＋ Add Ingredient':'＋ Add Step';add.onclick=()=>item();
+    div.append(head,list,add);container.append(div);
+  }
+  function fill(r){
+    const fields={rName:r.name,rCategory:r.category,rPrepTime:r.prep_time,rCookTime:r.cook_time,rTotalTime:r.total_time,rServings:r.servings};
+    const nutrition={nCalories:'calories',nProtein:'protein',nCarbs:'carbs',nFat:'fat',nSodium:'sodium',nFiber:'fiber'};
+    // Only import nutrition if the source includes a defined serving size.
+    if(r.nutrition_serving_size)for(const [id,k] of Object.entries(nutrition))fields[id]=r.nutrition?.[k];
+    const relevant=Object.keys(fields).some(id=>$(id)?.value.trim()&&String(fields[id]??'')!==$(id).value);
+    const existing=[...modal.querySelectorAll('#ingredientSections li input,#instructionSections li input')].some(i=>i.value.trim()) || Object.keys(nutrition).some(id=>$(id).value.trim());
+    if((relevant||existing)&&!confirm('Replace existing recipe details, ingredients and instructions with the imported recipe?'))return false;
+    Object.entries(fields).forEach(([id,value])=>{if($(id))$(id).value=value==null?'':clean(value);});
+    // On import, never attach prior recipe nutrition to a new recipe.
+    for(const id of Object.keys(nutrition)) if(!r.nutrition_serving_size)$(id).value='';
+    $('ingredientSections').replaceChildren();r.ingredient_sections.forEach(s=>section('ingredient',s.name,s.items));
+    $('instructionSections').replaceChildren();r.instruction_sections.forEach(s=>section('instruction',s.name,s.steps));
+    const source=['Source: '+clean(r.source),r.author?'Original recipe author: '+clean(r.author):'',r.yield?'Original yield: '+clean(r.yield):'',r.nutrition_serving_size?'Nutrition serving size: '+clean(r.nutrition_serving_size):''].filter(Boolean).join('\n');
+    const old=$('rNotes').value.trim();
+    $('rNotes').value=[old,source].filter(Boolean).join('\n\n');
+    return true;
+  }
+  async function importLink(){
+    if(busy)return;
+    let u;try{u=new URL($('recipeLinkURL').value.trim());if(u.protocol!=='https:')throw new Error();}
+    catch(e){status('Paste a valid HTTPS recipe page link.',true);return;}
+    if(!code)code=prompt('Enter your family scan passphrase to import this website:')||'';
+    if(!code){status('Import canceled.');return;}
+    const id=++token;
+    busy=true;$('recipeLinkGo').disabled=true;$('recipeLinkURL').disabled=true;
+    status('Finding the recipe card on this website...');
+    try{
+      const response=await fetch(WORKER+'/recipe',{
+        method:'POST',headers:{'Content-Type':'application/json','X-Scan-Code':code},
+        body:JSON.stringify({url:u.href})
+      });
+      const data=await response.json();
+      if(id!==token)return;
+      if(!response.ok){if(response.status===401)code='';throw new Error(data.error||'Recipe import failed.');}
+      if(!data.recipe||!Array.isArray(data.recipe.ingredient_sections)||!Array.isArray(data.recipe.instruction_sections))throw new Error('No complete recipe card was returned.');
+      if(fill(data.recipe)){
+        const r=data.recipe;
+        const ingredients=r.ingredient_sections.reduce((n,s)=>n+s.items.length,0);
+        const steps=r.instruction_sections.reduce((n,s)=>n+s.steps.length,0);
+        status('Imported '+ingredients+' ingredients and '+steps+' instruction steps. Review the details and save the recipe manually.'+(!r.servings?' Check the serving size; it could not be extracted as a number.':''));
+      }else status('Import canceled. Existing recipe kept.');
+    }catch(e){if(id===token)status(e.message||'Could not import this recipe.',true);}
+    finally{if(id===token){busy=false;$('recipeLinkGo').disabled=false;$('recipeLinkURL').disabled=false;}}
+  }
+  $('recipeLinkGo').onclick=importLink;
+  $('recipeLinkURL').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();importLink();}});
+  ['openAddModal','closeModal','populateFormForEdit'].forEach(name=>{
+    const previous=window[name];if(typeof previous!=='function')return;
+    window[name]=function(...args){
+      token++;busy=false;$('recipeLinkGo').disabled=false;$('recipeLinkURL').disabled=false;$('recipeLinkURL').value='';status('');
+      return previous.apply(this,args);
+    };
+  });
+})();
+</script>
+
 </body>
 </html>
